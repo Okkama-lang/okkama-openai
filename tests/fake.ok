@@ -1,0 +1,163 @@
+module fake;
+
+// A fake of POST /v1/responses for the tests: the request's model names the
+// scenario. Streams are sent in pieces cut through lines and fields.
+
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "http/message" take Request, Response;
+import "http/status" take StatusCode;
+import "http/body" take BytesBody, OneShotBody, BodyReading;
+import "http/header" take Headers, Header;
+import "json" take ParsedJson;
+import "encoding/utf" take Utf8Encoded;
+import "async/atomic" take Atomic;
+import "time/clock" take Timing;
+import "time/duration" take Duration;
+
+// The fake API.
+object FakeResponses does Handling {
+    has clock is Timing;
+    has seen is Atomic<@string>;
+
+    // A fake that waits on clock when a stream stalls.
+    FakeResponses(clock is Timing) {
+        self.clock = clock;
+        let empty is @string = [];
+        seen = Atomic(empty);
+    }
+
+    // The requests so far: "authorization body".
+    seen() is @string {
+        seen.value();
+    }
+
+    // Answers by the request's model.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.text(1048576);
+        let authorization = request::Head::headers.maybe("Authorization").text() else "";
+        seen.replace(seen.value() + [authorization + " " + body]);
+        if authorization != "Bearer test-key" {
+            return self.json(
+                401,
+                "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\",\"message\":\"Incorrect API key\"}}",
+                []
+            );
+        }
+        let model = ParsedJson(body).root().text("model");
+        if model == "rate" {
+            return self.json(
+                429,
+                "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+                [Header(name: "retry-after", value: "7")]
+            );
+        }
+        if model == "bad" {
+            return self.json(
+                400,
+                "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"bad_param\",\"message\":\"temperature is out of range\"}}",
+                []
+            );
+        }
+        if model == "stream-ok" {
+            return self.stream(
+                [
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_9\",\"status\":\"in_progress\"}}\n\n",
+                    "event: response.output_text.delta\nda",
+                    "ta: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hel\"}\n",
+                    "\nevent: response.reasoning_summary.delta\ndata: {\"type\":\"response.reasoning_summary.delta\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"lo\"}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_9\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n"
+                ],
+                false
+            );
+        }
+        if model == "stream-error" {
+            return self.stream(
+                [
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n",
+                    "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"The server had an error\"}\n\n"
+                ],
+                false
+            );
+        }
+        if model == "stream-stall" {
+            return self.stream(
+                [
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n"
+                ],
+                true
+            );
+        }
+        self.json(
+            200,
+            "{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi there\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":4,\"total_tokens\":15}}",
+            [Header(name: "x-request-id", value: "req_1")]
+        );
+    }
+
+    hidden json(status is int, text is string, headers is @Header) is HandlingResult {
+        let all = headers + [Header(name: "x-request-id", value: "req_1")];
+        ResponseHandling(
+            Response(
+                status: StatusCode(status).status(),
+                content: BytesBody(
+                    bytes: Utf8Encoded(text).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(entries: all)
+            )
+        );
+    }
+
+    hidden stream(pieces is @string, stall is bool) is HandlingResult {
+        ResponseHandling(
+            Response(
+                status: StatusCode(200).status(),
+                headers: Headers(Header(name: "Content-Type", value: "text/event-stream")),
+                body: OneShotBody(Pieces(pieces: pieces, stall: stall, clock: clock))
+            )
+        );
+    }
+}
+
+// A body given in pieces; with stall, it waits two seconds after the last.
+hidden object Pieces does BodyReading {
+    has pieces is @string;
+    has stall is bool;
+    has clock is Timing;
+    has at is Atomic<int>;
+    has shut is Atomic<bool>;
+
+    Pieces(pieces is @string, stall is bool, clock is Timing) {
+        self.pieces = pieces;
+        self.stall = stall;
+        self.clock = clock;
+        at = Atomic(0);
+        shut = Atomic(false);
+    }
+
+    async bytes(limit is int) is @byte {
+        let index = at.value();
+        if index < pieces.size() {
+            at.replace(index + 1);
+            return Utf8Encoded(pieces[index]).bytes();
+        }
+        if stall {
+            await clock.wait(Duration(seconds: 2.rat()));
+        }
+        let none_left is @byte = [];
+        none_left;
+    }
+
+    trailers() is Headers {
+        Headers();
+    }
+
+    closed() is bool {
+        shut.value();
+    }
+
+    close() is void {
+        shut.replace(true);
+    }
+}

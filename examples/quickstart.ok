@@ -1,0 +1,57 @@
+module quickstart;
+
+// Streams the answer to a prompt and prints it as it comes, then the tokens
+// used. OPENAI_API_KEY is the key; OPENAI_MODEL the model (gpt-4.1-mini by
+// default); OPENAI_BASE_URL another endpoint (the tests' fake). The prompt is
+// the first argument.
+
+import "pkg/openai/src/openai" take OpenAI, ResponseRequest, InputMessage, OpenAIFailure,
+    StreamKind, ResponseStreamEnded;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "io/stdout" take Stdout, Stderr;
+
+async main() is int {
+    let environment = Environment();
+    let openai = OpenAI(
+        key: environment.text("OPENAI_API_KEY"),
+        base: environment.maybe("OPENAI_BASE_URL").text() else "https://api.openai.com/v1",
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let arguments = ProcessArguments().strings();
+    let prompt = if arguments.size() > 0: arguments[0] else: "Say hello in five words.";
+    let request = ResponseRequest(
+        model: environment.maybe("OPENAI_MODEL").text() else "gpt-4.1-mini",
+        input: [InputMessage(speaker: "user", text: prompt)]
+    );
+    let out = Stdout();
+    try {
+        let stream = await openai.stream(request);
+        loop {
+            let event = try {
+                await stream.event();
+            }
+            catch e is ResponseStreamEnded {
+                last;
+            };
+            if event.kind() == StreamKind.text_delta {
+                out.write(event.text());
+            }
+            else if event.kind() == StreamKind.completed {
+                out.writeln("");
+                out.writeln("(tokens: ", event.response().usage().total().string(), ")");
+            }
+            else if event.kind() == StreamKind.error {
+                Stderr().writeln("stream error: ", event.text());
+                return 1;
+            }
+        }
+        0;
+    }
+    catch OpenAIFailure.rate_limited(seconds, request_id) {
+        Stderr().writeln("rate limited: retry in ", seconds.string(), " s (", request_id, ")");
+        2;
+    };
+}
