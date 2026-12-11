@@ -1,0 +1,634 @@
+module openai;
+
+// A typed client of the OpenAI Responses API (POST /v1/responses), whole or
+// streamed, with function tools, usage and distinct failure states.
+//
+//     let openai = OpenAI(key: Environment().text("OPENAI_API_KEY"));
+//     let answer = await openai.response(ResponseRequest(model: "gpt-4.1-mini", input: [InputMessage(speaker: "user", text: "Hi")]));
+//     answer.text();                                  // the output text
+//
+//     let stream = await openai.stream(request);
+//     loop {
+//         let event = await stream.event();           // ResponseStreamEnded after the last
+//         if event.kind() == StreamKind.text_delta { Stdout().write(event.text()); }
+//     }
+//
+// A response is completed, incomplete (with its reason: max_output_tokens,
+// content_filter, …) or failed (with its error); response() and the
+// completed/incomplete/failed stream events carry it as an OpenAIResponse.
+// Function calls come back as FunctionCall (call id, name, the arguments as
+// JSON); their results go back as InputFunctionOutput items. An HTTP failure
+// is OpenAIFailure: rate_limited (429, with the seconds of Retry-After when
+// sent), unauthorized (401), api (any other status, with the error's type,
+// code and message) and malformed; each carries the x-request-id. A stream
+// event of a type this package does not know is StreamKind.other with its
+// type, never a failure. The key goes only in the Authorization header.
+
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging, ClientResponse;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take JsonBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "http/sse" take ServerEvents, EventStreamEnded;
+import "strings/parse" take Number;
+
+// Why a call failed.
+enum OpenAIFailure is Error = (
+    // HTTP 429: wait retry_after seconds (0 when the answer did not say).
+    rate_limited(retry_after is int, request_id is string),
+    // HTTP 401: a missing, wrong or revoked key.
+    unauthorized(request_id is string),
+    // Any other failed status, with the API's error.
+    api(status is int, kind is string, code is string, message is string, request_id is string),
+    // An answer that is not what the API documents.
+    malformed(reason is string)
+);
+
+// The end of a stream: no event after the last.
+enum ResponseStreamEnded is Error = (
+    // The stream has no more events.
+    ended
+);
+
+// The client.
+object OpenAI {
+    has key, base is string;
+    has client is Exchanging;
+
+    // The API at base (https://api.openai.com/v1) with key.
+    OpenAI(
+        key is string,
+        base is string = "https://api.openai.com/v1",
+        client is Exchanging = HttpClient()
+    ) {
+        confirm key != "" else throw OpenAIFailure.malformed("an empty API key");
+        self.key = key;
+        self.base = base;
+        self.client = client;
+    }
+
+    // The whole response to request.
+    async response(request is ResponseRequest) is OpenAIResponse {
+        let reply = await client.response(self.post(request.json(false)));
+        let text = await reply.text();
+        OpenAIAnswer(reply).checked(text);
+        OpenAIResponse(OpenAIJson(text).root());
+    }
+
+    // The response to request as a stream of events.
+    async stream(request is ResponseRequest) is ResponseStream {
+        let reply = await client.response(self.post(request.json(true)));
+        if StatusCode(reply::Head::status).number() != 200 {
+            OpenAIAnswer(reply).checked(await reply.text());
+        }
+        ResponseStream(client: client, reply: reply, events: ServerEvents(reply.reading()));
+    }
+
+    hidden post(body is Json) is Request {
+        Request(
+            url: base + "/responses",
+            method: Method.post,
+            content: JsonBody(body),
+            headers: Headers(Header(name: "Authorization", value: "Bearer " + key))
+        );
+    }
+}
+
+// What to ask: the model, the input items, the tools and the limits.
+object ResponseRequest {
+    has model, instructions, previous is string;
+    has input is @InputItem;
+    has tools is @FunctionTool;
+    has max_output is int;
+
+    // input for model; instructions, tools, an output-token limit and the
+    // previous response's id (for a conversation the API keeps) are optional.
+    ResponseRequest(
+        model is string,
+        input is @InputItem,
+        instructions is string = "",
+        tools is @FunctionTool = [],
+        max_output_tokens is int = 0,
+        previous_response_id is string = ""
+    ) {
+        confirm model != "" && input.size() > 0
+            else throw OpenAIFailure.malformed("a request needs a model and input");
+        self.model = model;
+        self.input = input;
+        self.instructions = instructions;
+        self.tools = tools;
+        max_output = max_output_tokens;
+        previous = previous_response_id;
+    }
+
+    // The request body.
+    json(stream is bool) is Json {
+        let base_fields is @JsonField = [
+            JsonField("model", model),
+            JsonField("input", Json(items: input.map() -> item {
+                item.json();
+            }))
+        ];
+        let told is @JsonField = if instructions == "": [] else: [
+            JsonField("instructions", instructions)
+        ];
+        let tooled is @JsonField = if tools.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("tools", Json(items: tools.map() -> tool {
+                tool.json();
+            }))];
+        };
+        let limited is @JsonField = if max_output == 0: [] else: [
+            JsonField("max_output_tokens", max_output)
+        ];
+        let continued is @JsonField = if previous == "": [] else: [
+            JsonField("previous_response_id", previous)
+        ];
+        let streamed is @JsonField = if stream: [JsonField("stream", true)] else: [];
+        Json(fields: base_fields + told + tooled + limited + continued + streamed);
+    }
+}
+
+// An input item.
+role InputItem {
+    // The item's JSON.
+    json() is Json;
+}
+
+// A message from user, assistant, system or developer, with text.
+object InputMessage does InputItem {
+    has speaker, text is string;
+
+    // text from speaker: user, assistant, system or developer (the API's role).
+    InputMessage(speaker is string, text is string) {
+        confirm ["user", "assistant", "system", "developer"].contains(speaker)
+            else throw OpenAIFailure.malformed(
+                "an input message's speaker is user, assistant, system or developer"
+            );
+        self.speaker = speaker;
+        self.text = text;
+    }
+
+    // The item's JSON.
+    json() is Json {
+        Json(JsonField("role", speaker), JsonField("content", text));
+    }
+}
+
+// The output of a function call, sent back as input.
+object InputFunctionOutput does InputItem {
+    has call, output is string;
+
+    // output for the call call_id.
+    InputFunctionOutput(call_id is string, output is string) {
+        call = call_id;
+        self.output = output;
+    }
+
+    // The item's JSON.
+    json() is Json {
+        Json(
+            JsonField("type", "function_call_output"),
+            JsonField("call_id", call),
+            JsonField("output", output)
+        );
+    }
+}
+
+// A function the model may call, with its parameters' JSON Schema.
+object FunctionTool {
+    has name, description is string;
+    has parameters is Json;
+
+    // The function name, described, taking parameters.
+    FunctionTool(name is string, description is string, parameters is Json) {
+        self.name = name;
+        self.description = description;
+        self.parameters = parameters;
+    }
+
+    // The tool's JSON.
+    json() is Json {
+        Json(
+            JsonField("type", "function"),
+            JsonField("name", name),
+            JsonField("description", description),
+            JsonField("parameters", parameters)
+        );
+    }
+}
+
+// How a response ended.
+enum ResponseState = (
+    // All output was produced.
+    completed,
+    // Output stopped early; reason() says why.
+    incomplete,
+    // The response failed; error() says why.
+    failed,
+    // Still running (a stream's first events, or background mode).
+    running
+);
+
+// A response.
+object OpenAIResponse {
+    has json is Json;
+
+    // The response object.
+    OpenAIResponse(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("id") && json.has("status")
+            else throw OpenAIFailure.malformed("a response without id or status");
+        self.json = json;
+    }
+
+    // Its id, for previous_response_id.
+    id() is string {
+        json.text("id");
+    }
+
+    // How it ended.
+    state() is ResponseState {
+        let status = json.text("status");
+        if status == "completed" {
+            ResponseState.completed;
+        }
+        else if status == "incomplete" {
+            ResponseState.incomplete;
+        }
+        else if status == "failed" || status == "cancelled" {
+            ResponseState.failed;
+        }
+        else {
+            ResponseState.running;
+        }
+    }
+
+    // Why it is incomplete (max_output_tokens, content_filter), or "".
+    reason() is string {
+        if json.has("incomplete_details")
+            && json.get("incomplete_details").kind() == JsonKind.object_value {
+            json.get("incomplete_details").maybe("reason").text() else "";
+        }
+        else {
+            "";
+        }
+    }
+
+    // The error of a failed response, as "code: message", or "".
+    error() is string {
+        if json.has("error") && json.get("error").kind() == JsonKind.object_value {
+            let failure = json.get("error");
+            (failure.maybe("code").text() else "") + ": " +
+                (failure.maybe("message").text() else "");
+        }
+        else {
+            "";
+        }
+    }
+
+    // All output text, in order.
+    text() is string {
+        self.output().filter() -> item {
+            (item.maybe("type").text() else "") == "message";
+        }.map() -> message {
+            message.list("content").filter() -> part {
+                (part.maybe("type").text() else "") == "output_text";
+            }.map() -> part {
+                part.text("text");
+            }.join("");
+        }.join("");
+    }
+
+    // The function calls the model made.
+    calls() is @FunctionCall {
+        self.output().filter() -> item {
+            (item.maybe("type").text() else "") == "function_call";
+        }.map() -> item {
+            FunctionCall(item);
+        };
+    }
+
+    // The tokens it used.
+    usage() is TokenUsage {
+        if json.has("usage") && json.get("usage").kind() == JsonKind.object_value {
+            TokenUsage(json.get("usage"));
+        }
+        else {
+            TokenUsage(Json(fields: []));
+        }
+    }
+
+    hidden output() is @Json {
+        if json.has("output") && json.get("output").kind() == JsonKind.array_value: json.list(
+            "output"
+        ) else: [];
+    }
+}
+
+// A function call of the model.
+object FunctionCall {
+    has json is Json;
+
+    // The function_call output item.
+    FunctionCall(json is Json) {
+        confirm json.has("call_id") && json.has("name")
+            else throw OpenAIFailure.malformed("a function call without call_id or name");
+        self.json = json;
+    }
+
+    // Its id, for InputFunctionOutput.
+    call_id() is string {
+        json.text("call_id");
+    }
+
+    // The function's name.
+    name() is string {
+        json.text("name");
+    }
+
+    // The arguments, parsed; OpenAIFailure.malformed when they are not JSON.
+    arguments() is Json {
+        OpenAIJson(json.maybe("arguments").text() else "{}").root();
+    }
+}
+
+// Token counts of a response.
+object TokenUsage {
+    has json is Json;
+
+    // The usage object.
+    TokenUsage(json is Json) {
+        self.json = json;
+    }
+
+    // Input tokens.
+    input() is int {
+        json.maybe("input_tokens").int() else 0;
+    }
+
+    // Output tokens.
+    output() is int {
+        json.maybe("output_tokens").int() else 0;
+    }
+
+    // Both.
+    total() is int {
+        json.maybe("total_tokens").int() else self.input() + self.output();
+    }
+}
+
+// What a stream event is.
+enum StreamKind = (
+    // A piece of output text: text().
+    text_delta,
+    // A piece of a function call's arguments: text(), for the item at index().
+    arguments_delta,
+    // An output item is complete: item(), a message or a function call.
+    item_done,
+    // The response completed: response().
+    completed,
+    // The response stopped early: response() with its reason.
+    incomplete,
+    // The response failed: response() with its error.
+    failed,
+    // An error event: text() is its message.
+    error,
+    // Any other event type: type() names it.
+    other
+);
+
+// One event of a stream.
+object StreamEvent {
+    has type is string;
+    has json is Json;
+
+    // The event of this type with data json.
+    StreamEvent(type is string, json is Json) {
+        self.type = type;
+        self.json = json;
+    }
+
+    // The event's type as the API names it.
+    type() is string {
+        type;
+    }
+
+    // What it is.
+    kind() is StreamKind {
+        if type == "response.output_text.delta" {
+            StreamKind.text_delta;
+        }
+        else if type == "response.function_call_arguments.delta" {
+            StreamKind.arguments_delta;
+        }
+        else if type == "response.output_item.done" {
+            StreamKind.item_done;
+        }
+        else if type == "response.completed" {
+            StreamKind.completed;
+        }
+        else if type == "response.incomplete" {
+            StreamKind.incomplete;
+        }
+        else if type == "response.failed" {
+            StreamKind.failed;
+        }
+        else if type == "error" {
+            StreamKind.error;
+        }
+        else {
+            StreamKind.other;
+        }
+    }
+
+    // The delta of a text or arguments event, or an error's message.
+    text() is string {
+        if self.kind() == StreamKind.error {
+            json.maybe("message").text() else "";
+        }
+        else {
+            json.maybe("delta").text() else "";
+        }
+    }
+
+    // The output index of a delta or item event.
+    index() is int {
+        json.maybe("output_index").int() else 0;
+    }
+
+    // The item of an item_done event.
+    item() is Json {
+        confirm json.has("item") else throw OpenAIFailure.malformed(type + " without item");
+        json.get("item");
+    }
+
+    // The response of a completed, incomplete or failed event.
+    response() is OpenAIResponse {
+        confirm json.has("response") else throw OpenAIFailure.malformed(type + " without response");
+        OpenAIResponse(json.get("response"));
+    }
+}
+
+// A streamed response: its events in order. It keeps the client and the HTTP
+// response whose body it reads, so the connection stays open while the stream
+// lives, even when the OpenAI object that made it is gone.
+object ResponseStream {
+    has client is Exchanging;
+    has reply is ClientResponse;
+    has events is ServerEvents;
+
+    // The events read from reply's text/event-stream body, sent by client.
+    ResponseStream(client is Exchanging, reply is ClientResponse, events is ServerEvents) {
+        self.client = client;
+        self.reply = reply;
+        self.events = events;
+    }
+
+    // The next event; ResponseStreamEnded after the last.
+    async event() is StreamEvent {
+        let arrived = try {
+            await events.event();
+        }
+        catch e is EventStreamEnded {
+            throw ResponseStreamEnded.ended;
+        };
+        let data = arrived::Event::data;
+        let parsed = OpenAIJson(data).root();
+        let type = if arrived::Event::event != "" && arrived::Event::event != "message" {
+            arrived::Event::event;
+        }
+        else {
+            parsed.maybe("type").text() else "";
+        };
+        StreamEvent(type, parsed);
+    }
+
+    // Stops reading; the server sees the connection close.
+    close() is void {
+        events.close();
+    }
+}
+
+hidden object OpenAIJson {
+    has text is string;
+
+    OpenAIJson(text is string) {
+        self.text = text;
+    }
+
+    root() is Json {
+        try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            throw OpenAIFailure.malformed("an answer that is not JSON");
+        };
+    }
+}
+
+hidden object OpenAIAnswer {
+    has reply is ClientResponse;
+
+    OpenAIAnswer(reply is ClientResponse) {
+        self.reply = reply;
+    }
+
+    checked(text is string) is void {
+        let status = StatusCode(reply::Head::status).number();
+        if status >= 200 && status < 300 {
+            return;
+        }
+        let request = reply::Head::headers.maybe("x-request-id").text() else "";
+        if status == 429 {
+            let wait = try {
+                Number(reply::Head::headers.maybe("retry-after").text() else "0").int();
+            }
+            catch e is Error {
+                0;
+            };
+            throw OpenAIFailure.rate_limited(wait, request);
+        }
+        if status == 401 {
+            throw OpenAIFailure.unauthorized(request);
+        }
+        let parsed = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            throw OpenAIFailure.api(status, "", "", "HTTP " + status.string(), request);
+        };
+        let failure = if parsed.kind() == JsonKind.object_value && parsed.has("error") {
+            parsed.get("error");
+        }
+        else {
+            Json(fields: []);
+        };
+        throw OpenAIFailure.api(
+            status,
+            failure.maybe("type").text() else "",
+            failure.maybe("code").text() else "",
+            failure.maybe("message").text() else "",
+            request
+        );
+    }
+}
+
+test "a request says what the API reads" {
+    let weather = FunctionTool(
+        name: "weather",
+        description: "Weather in a city",
+        parameters: ParsedJson(
+            "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+        ).root()
+    );
+    let request = ResponseRequest(
+        model: "gpt-4.1-mini",
+        input: [
+            InputMessage(speaker: "user", text: "Weather?"),
+            InputFunctionOutput(call_id: "c1", output: "{\"t\":3}")
+        ],
+        instructions: "Be brief.",
+        tools: [weather],
+        max_output_tokens: 64
+    );
+    test.is(
+        request.json(true).string(),
+        "{\"model\":\"gpt-4.1-mini\",\"input\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"{\\\"t\\\":3}\"}],\"instructions\":\"Be brief.\",\"tools\":[{\"type\":\"function\",\"name\":\"weather\",\"description\":\"Weather in a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"max_output_tokens\":64,\"stream\":true}"
+    );
+}
+
+test "a response is read into its state, text, calls and usage" {
+    let done = OpenAIResponse(
+        ParsedJson(
+            "{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hel\"},{\"type\":\"output_text\",\"text\":\"lo\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"total_tokens\":12}}"
+        ).root()
+    );
+    test.ok(done.state() == ResponseState.completed);
+    test.is(done.text(), "Hello");
+    test.is(done.calls()[0].arguments().text("city"), "Oslo");
+    test.is(done.usage().total(), 12);
+    let cut = OpenAIResponse(
+        ParsedJson(
+            "{\"id\":\"resp_2\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[]}"
+        ).root()
+    );
+    test.ok(cut.state() == ResponseState.incomplete);
+    test.is(cut.reason(), "max_output_tokens");
+    let failed = OpenAIResponse(
+        ParsedJson(
+            "{\"id\":\"resp_3\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}"
+        ).root()
+    );
+    test.ok(failed.state() == ResponseState.failed);
+    test.is(failed.error(), "server_error: boom");
+    test.throws(OpenAIFailure) {
+        FunctionCall(
+            ParsedJson("{\"call_id\":\"c\",\"name\":\"n\",\"arguments\":\"{oops\"}").root()
+        ).arguments();
+    };
+}

@@ -1,0 +1,192 @@
+module responses_suite;
+
+// The client against the fake of tests/fake.ok on 127.0.0.1: whole responses,
+// failures, a stream cut through lines, an error in a stream and a cancelled
+// stream. No real key and no network beyond 127.0.0.1.
+
+import "fake" take FakeResponses;
+import "pkg/openai/src/openai" take OpenAI, ResponseRequest, InputMessage, OpenAIFailure,
+    ResponseState, StreamKind, ResponseStreamEnded, StreamEvent, ResponseStream;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "net/tcp" take TcpListening;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+
+hidden object Fixture {
+    has server is HttpServer;
+    has api is FakeResponses;
+
+    Fixture(server is HttpServer, api is FakeResponses) {
+        self.server = server;
+        self.api = api;
+    }
+
+    openai(key is string) is OpenAI {
+        OpenAI(
+            key: key,
+            base: "http://127.0.0.1:" + server::Local::port.string() + "/v1",
+            client: HttpClient(endpoints: LoopbackEndpoints())
+        );
+    }
+
+    api() is FakeResponses {
+        api;
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 10.rat()));
+    }
+}
+
+hidden object Fixtures {
+    Fixtures();
+
+    async started() is Fixture {
+        let api = FakeResponses(SystemClock());
+        let server = HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: api,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+        Fixture(server: server, api: api);
+    }
+}
+
+// Every event of a stream until its end, as "kind:text".
+hidden object Drain {
+    has stream is ResponseStream;
+
+    Drain(stream is ResponseStream) {
+        self.stream = stream;
+    }
+
+    async all() is @StreamEvent {
+        let empty is @StreamEvent = [];
+        let found = Atomic(empty);
+        loop {
+            let event = try {
+                await stream.event();
+            }
+            catch e is ResponseStreamEnded {
+                last;
+            };
+            found.replace(found.value() + [event]);
+        }
+        found.value();
+    }
+}
+
+hidden object Ask {
+    Ask();
+
+    request(model is string) is ResponseRequest {
+        ResponseRequest(model: model, input: [InputMessage(speaker: "user", text: "Hi")]);
+    }
+}
+
+async test "a whole response is typed, with its calls and usage" {
+    let fixture = await Fixtures().started();
+    let answer = await fixture.openai("test-key").response(Ask().request("gpt-test"));
+    test.ok(answer.state() == ResponseState.completed);
+    test.is(answer.text(), "Hi there");
+    test.is(answer.calls()[0].name(), "weather");
+    test.is(answer.calls()[0].arguments().text("city"), "Oslo");
+    test.is(answer.usage().total(), 15);
+    test.ok(fixture.api().seen()[0].starts_with("Bearer test-key {\"model\":\"gpt-test\""));
+    await fixture.close();
+}
+
+async test "rate limits, a wrong key and API errors are distinct failures" {
+    let fixture = await Fixtures().started();
+    let openai = fixture.openai("test-key");
+    let limited = try {
+        await openai.response(Ask().request("rate"));
+        "";
+    }
+    catch OpenAIFailure.rate_limited(seconds, request) {
+        seconds.string() + " " + request;
+    };
+    test.is(limited, "7 req_1");
+    let bad = try {
+        await openai.response(Ask().request("bad"));
+        "";
+    }
+    catch OpenAIFailure.api(status, kind, code, message, _request) {
+        status.string() + " " + kind + " " + code + " " + message;
+    };
+    test.is(bad, "400 invalid_request_error bad_param temperature is out of range");
+    let wrong = try {
+        await fixture.openai("other-key").response(Ask().request("gpt-test"));
+        "";
+    }
+    catch OpenAIFailure.unauthorized(request) {
+        "unauthorized " + request;
+    };
+    test.is(wrong, "unauthorized req_1");
+    await fixture.close();
+}
+
+async test "a stream cut through lines gives whole events, unknown types included" {
+    let fixture = await Fixtures().started();
+    let events = await Drain(await fixture.openai("test-key").stream(Ask().request("stream-ok")))
+        .all();
+    let deltas is @string = events.filter() -> event {
+        event.kind() == StreamKind.text_delta;
+    }.map() -> event {
+        event.text();
+    };
+    test.is(deltas.join(""), "Hello");
+    test.is(
+        events.filter() -> event {
+            event.kind() == StreamKind.other;
+        }.map() -> event {
+            event.type();
+        },
+        [
+            "response.created",
+            "response.reasoning_summary.delta"
+        ]
+    );
+    let last_event = events[events.size() - 1];
+    test.ok(last_event.kind() == StreamKind.completed);
+    test.is(last_event.response().usage().total(), 5);
+    test.ok(fixture.api().seen()[0].contains("\"stream\":true"));
+    await fixture.close();
+}
+
+async test "an error inside a stream is an event, then the stream ends" {
+    let fixture = await Fixtures().started();
+    let events = await Drain(await fixture.openai("test-key").stream(Ask().request("stream-error")))
+        .all();
+    test.is(events.size(), 2);
+    test.ok(events[1].kind() == StreamKind.error);
+    test.is(events[1].text(), "The server had an error");
+    await fixture.close();
+}
+
+async test "a stalled stream is cancelled by a deadline and closed" {
+    let fixture = await Fixtures().started();
+    let stream = await fixture.openai("test-key").stream(Ask().request("stream-stall"));
+    test.is((await stream.event()).text(), "first");
+    let waited = Within(
+        origin: stream.event(),
+        limit: Duration(seconds: rat(3, 10)),
+        clock: SystemClock()
+    );
+    let outcome = try {
+        await waited.outcome();
+        "event";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.is(outcome, "timed out");
+    stream.close();
+    await fixture.close();
+}
