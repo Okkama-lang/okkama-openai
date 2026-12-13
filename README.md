@@ -5,7 +5,7 @@ whole and streamed responses, function tools and their outputs, token usage, and
 incomplete and failed responses and for each kind of HTTP failure. Pure Okkama over std's HTTP client and its
 server-sent events reader (0.7.5 or later).
 
-```okkama
+```typescript
 let openai = OpenAI(key: Environment().text("OPENAI_API_KEY"));
 let answer = await openai.response(ResponseRequest(model: "gpt-4.1-mini", input: [InputMessage(speaker: "user", text: "Hi")]));
 Stdout().writeln(answer.text());
